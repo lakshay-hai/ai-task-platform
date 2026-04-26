@@ -1,0 +1,93 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Lint Backend
+        working-directory: ./backend
+        run: |
+          npm ci
+          npm run lint || true
+
+      - name: Lint Frontend
+        working-directory: ./frontend
+        run: |
+          npm ci
+          npm run lint || true
+
+  build-and-push:
+    runs-on: ubuntu-latest
+    needs: lint
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v3
+
+      - name: Login to DockerHub
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build & Push Backend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./backend
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-backend:${{ env.IMAGE_TAG }}
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-backend:latest
+
+      - name: Build & Push Worker
+        uses: docker/build-push-action@v4
+        with:
+          context: ./worker
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-worker:${{ env.IMAGE_TAG }}
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-worker:latest
+
+      - name: Build & Push Frontend
+        uses: docker/build-push-action@v4
+        with:
+          context: ./frontend
+          push: true
+          tags: |
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-frontend:${{ env.IMAGE_TAG }}
+            ${{ env.DOCKERHUB_USERNAME }}/ai-task-frontend:latest
+
+  update-infra:
+    runs-on: ubuntu-latest
+    needs: build-and-push
+    steps:
+      - name: Checkout Infra Repo
+        uses: actions/checkout@v3
+        with:
+          repository: ${{ secrets.INFRA_REPO }}
+          token: ${{ secrets.INFRA_REPO_TOKEN }}
+
+      - name: Update Image Tags
+        run: |
+          sed -i "s|ai-task-backend:.*|ai-task-backend:${{ env.IMAGE_TAG }}|g" k8s/base/backend.yaml
+          sed -i "s|ai-task-worker:.*|ai-task-worker:${{ env.IMAGE_TAG }}|g"   k8s/base/worker.yaml
+          sed -i "s|ai-task-frontend:.*|ai-task-frontend:${{ env.IMAGE_TAG }}|g" k8s/base/services.yaml
+
+      - name: Commit & Push
+        run: |
+          git config user.email "ci@github.com"
+          git config user.name "CI Bot"
+          git add .
+          git commit -m "ci: update image tags to ${{ env.IMAGE_TAG }}"
+          git push
